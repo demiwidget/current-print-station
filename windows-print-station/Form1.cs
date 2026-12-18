@@ -111,6 +111,10 @@ public sealed class Form1 : Form
     private readonly System.Windows.Forms.Timer _cooldownTimer = new();
     private readonly System.Windows.Forms.Timer _apiCallCountTimer = new();
     private bool _isPollingApiQuota;
+    private int? _quotaLimit;
+    private int? _quotaRemaining;
+    private DateTimeOffset? _quotaReset;
+    private DateTimeOffset _nextQuotaPoll = DateTimeOffset.MinValue;
     private string _cachedViewId = "";
     private DateTime _cachedViewLoadedAt = DateTime.MinValue;
     private IReadOnlyList<OpportunityLookupResult> _cachedViewOpportunities = [];
@@ -128,9 +132,20 @@ public sealed class Form1 : Form
         _currentRmsClient.ApiQuotaReceived += UpdateApiQuotaDisplay;
         _autoDownloadTimer.Tick += async (_, _) => await AutoDownloadTimerTickAsync();
         _cooldownTimer.Interval = 1000;
-        _cooldownTimer.Tick += (_, _) => UpdateCooldownDisplay();
-        _apiCallCountTimer.Interval = 60_000;
-        _apiCallCountTimer.Tick += async (_, _) => await PollApiQuotaAsync();
+        _cooldownTimer.Tick += (_, _) =>
+        {
+            UpdateCooldownDisplay();
+        };
+        _apiCallCountTimer.Interval = 1000;
+        _apiCallCountTimer.Tick += async (_, _) =>
+        {
+            UpdateQuotaText();
+            if (DateTimeOffset.UtcNow >= _nextQuotaPoll)
+            {
+                _nextQuotaPoll = DateTimeOffset.UtcNow.AddMinutes(1);
+                await PollApiQuotaAsync();
+            }
+        };
         Load += OnLoad;
         FormClosing += OnFormClosing;
     }
@@ -2128,12 +2143,27 @@ public sealed class Form1 : Form
             return;
         }
 
-        var resetText = remaining == 0 && reset is { } resetTime
-            ? $" | Next request at {resetTime.ToLocalTime():HH:mm:ss}"
-            : "";
-        _apiCallCountLabel.Text = limit is int total && remaining is int left && left <= total
+        _quotaLimit = limit;
+        _quotaRemaining = remaining;
+        _quotaReset = reset;
+        UpdateQuotaText();
+    }
+
+    private void UpdateQuotaText()
+    {
+        var resetText = "";
+        if (_quotaReset is { } resetTime)
+        {
+            var timeLeft = resetTime - DateTimeOffset.UtcNow;
+            var countdown = timeLeft > TimeSpan.Zero
+                ? $"in {(int)timeLeft.TotalMinutes}m {timeLeft.Seconds:D2}s"
+                : "time reached";
+            resetText = $" | Reset {resetTime.ToLocalTime():HH:mm:ss} ({countdown})";
+        }
+
+        _apiCallCountLabel.Text = _quotaLimit is int total && _quotaRemaining is int left && left <= total
             ? $"Current-RMS API quota: {total - left:N0} / {total:N0} used | {left:N0} remaining{resetText}"
-            : limit is int knownLimit
+            : _quotaLimit is int knownLimit
                 ? $"Current-RMS API quota: {knownLimit:N0} limit | Remaining unavailable"
                 : "Current-RMS API quota: unavailable";
     }
