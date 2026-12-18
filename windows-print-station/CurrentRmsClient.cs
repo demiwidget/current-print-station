@@ -8,7 +8,7 @@ public sealed class CurrentRmsClient
 {
     private readonly HttpClient _httpClient = new();
 
-    public event Action<DateTime>? ApiRequestSent;
+    public event Action<int?, int?, DateTimeOffset?>? ApiQuotaReceived;
 
     public async Task<string> TestConnectionAsync(string subdomain, string apiKey, CancellationToken cancellationToken = default)
     {
@@ -457,10 +457,36 @@ public sealed class CurrentRmsClient
         throw new InvalidOperationException(lastError?.Message ?? "PDF download failed.");
     }
 
-    private Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        ApiRequestSent?.Invoke(DateTime.Now);
-        return _httpClient.SendAsync(request, cancellationToken);
+        var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (request.RequestUri?.Host == "api.current-rms.com")
+        {
+            var limit = ReadQuotaHeader(response, "X-RateLimit-Limit");
+            var remaining = ReadQuotaHeader(response, "X-RateLimit-Remaining");
+            var reset = ReadRateLimitHeader(response, "X-RateLimit-Reset");
+            ApiQuotaReceived?.Invoke(limit, remaining,
+                reset is long seconds && seconds <= 253402300799
+                    ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+                    : null);
+        }
+
+        return response;
+    }
+
+    private static long? ReadRateLimitHeader(HttpResponseMessage response, string name)
+    {
+        return response.Headers.TryGetValues(name, out var values) &&
+            long.TryParse(values.FirstOrDefault(), out var number) && number >= 0
+            ? number
+            : null;
+    }
+
+    private static int? ReadQuotaHeader(HttpResponseMessage response, string name)
+    {
+        return ReadRateLimitHeader(response, name) is long number && number <= int.MaxValue
+            ? (int)number
+            : null;
     }
 
     private static HttpRequestMessage BuildHeaderAuthRequest(string url, string subdomain, string apiKey)

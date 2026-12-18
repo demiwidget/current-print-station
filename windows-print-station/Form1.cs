@@ -110,7 +110,7 @@ public sealed class Form1 : Form
     private readonly System.Windows.Forms.Timer _autoDownloadTimer = new();
     private readonly System.Windows.Forms.Timer _cooldownTimer = new();
     private readonly System.Windows.Forms.Timer _apiCallCountTimer = new();
-    private readonly Queue<DateTime> _apiCallTimes = new();
+    private bool _isPollingApiQuota;
     private string _cachedViewId = "";
     private DateTime _cachedViewLoadedAt = DateTime.MinValue;
     private IReadOnlyList<OpportunityLookupResult> _cachedViewOpportunities = [];
@@ -125,12 +125,12 @@ public sealed class Form1 : Form
         Font = new Font("Segoe UI", 10F);
 
         BuildUi();
-        _currentRmsClient.ApiRequestSent += RecordApiRequestSent;
+        _currentRmsClient.ApiQuotaReceived += UpdateApiQuotaDisplay;
         _autoDownloadTimer.Tick += async (_, _) => await AutoDownloadTimerTickAsync();
         _cooldownTimer.Interval = 1000;
         _cooldownTimer.Tick += (_, _) => UpdateCooldownDisplay();
-        _apiCallCountTimer.Interval = 1000;
-        _apiCallCountTimer.Tick += (_, _) => UpdateApiCallCountDisplay();
+        _apiCallCountTimer.Interval = 60_000;
+        _apiCallCountTimer.Tick += async (_, _) => await PollApiQuotaAsync();
         Load += OnLoad;
         FormClosing += OnFormClosing;
     }
@@ -262,7 +262,7 @@ public sealed class Form1 : Form
         _apiCallCountLabel.Font = new Font("Segoe UI", 10F, FontStyle.Bold);
         _apiCallCountLabel.ForeColor = Color.FromArgb(65, 78, 86);
         _apiCallCountLabel.Padding = new Padding(0, 6, 0, 0);
-        _apiCallCountLabel.Text = "Current-RMS API calls: 0 in the last 60s";
+        _apiCallCountLabel.Text = "Current-RMS API quota: waiting for response";
         scanPanel.Controls.Add(_apiCallCountLabel, 0, 5);
 
         _progressLabel.AutoSize = true;
@@ -836,7 +836,6 @@ public sealed class Form1 : Form
         Log($"Started. Log file: {SettingsStore.LogPath}");
         ConfigureAutoDownloadTimer();
         UpdateCooldownDisplay();
-        UpdateApiCallCountDisplay();
         _apiCallCountTimer.Start();
         _ = CheckForUpdatesInBackgroundAsync(showNoUpdateMessage: false);
         await Task.CompletedTask;
@@ -2116,7 +2115,7 @@ public sealed class Form1 : Form
         _kioskStatusLabel.Text = message;
     }
 
-    private void RecordApiRequestSent(DateTime timestamp)
+    private void UpdateApiQuotaDisplay(int? limit, int? remaining, DateTimeOffset? reset)
     {
         if (IsDisposed)
         {
@@ -2125,24 +2124,51 @@ public sealed class Form1 : Form
 
         if (InvokeRequired)
         {
-            BeginInvoke(new Action(() => RecordApiRequestSent(timestamp)));
+            BeginInvoke(new Action(() => UpdateApiQuotaDisplay(limit, remaining, reset)));
             return;
         }
 
-        _apiCallTimes.Enqueue(timestamp);
-        UpdateApiCallCountDisplay();
+        var resetText = remaining == 0 && reset is { } resetTime
+            ? $" | Next request at {resetTime.ToLocalTime():HH:mm:ss}"
+            : "";
+        _apiCallCountLabel.Text = limit is int total && remaining is int left && left <= total
+            ? $"Current-RMS API quota: {total - left:N0} / {total:N0} used | {left:N0} remaining{resetText}"
+            : limit is int knownLimit
+                ? $"Current-RMS API quota: {knownLimit:N0} limit | Remaining unavailable"
+                : "Current-RMS API quota: unavailable";
     }
 
-    private void UpdateApiCallCountDisplay()
+    private async Task PollApiQuotaAsync()
     {
-        var cutoff = DateTime.Now.AddSeconds(-60);
-        while (_apiCallTimes.Count > 0 && _apiCallTimes.Peek() < cutoff)
+        var subdomain = _subdomainBox.Text.Trim();
+        var apiKey = _apiKeyBox.Text.Trim();
+        if (_isPollingApiQuota || _isBusy || _isAutoDownloading || _settingsPage.Visible ||
+            subdomain.Length == 0 || apiKey.Length == 0 || IsPdfDownloadPaused(out _))
         {
-            _apiCallTimes.Dequeue();
+            return;
         }
 
-        _apiCallCountLabel.Text = $"Current-RMS API calls: {_apiCallTimes.Count} in the last 60s";
-        _apiCallCountLabel.Refresh();
+        _isPollingApiQuota = true;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await _currentRmsClient.TestConnectionAsync(subdomain, apiKey, timeout.Token);
+        }
+        catch (CurrentRmsRateLimitException ex)
+        {
+            if (!IsDisposed)
+            {
+                MarkPdfDownloadsRateLimited(ex);
+            }
+        }
+        catch (Exception)
+        {
+            UpdateApiQuotaDisplay(null, null, null);
+        }
+        finally
+        {
+            _isPollingApiQuota = false;
+        }
     }
 
     private void SetProgress(int current, int total, string message)
